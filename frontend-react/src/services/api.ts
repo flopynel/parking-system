@@ -13,7 +13,13 @@ export interface Session {
   status: SessionStatus;
   spot: number | null;
   photo: string;
+  /** Photo taken at the exit barrier (missing for sessions closed manually). */
+  exitPhoto?: string;
   confidence: number;
+  /** Optional backend explanation (rejection reason, manual close, unmatched exit). */
+  note?: string;
+  /** Entry cancelled by the ESP32 (car did not pass the barrier in time). */
+  cancelled?: boolean;
 }
 
 export interface WhitelistEntry {
@@ -33,6 +39,8 @@ export interface ParkingStatus {
   occupiedSpots?: number;
   activeSpots?: ActiveSpot[];
   stats?: ParkingStats;
+  /** When true, only whitelisted plates may enter. */
+  whitelistOnly?: boolean;
 }
 
 // Array rows retain the existing session/whitelist contract. Active map rows
@@ -54,6 +62,7 @@ export interface BackendParkingStatus {
   esp32Online: boolean;
   occupiedSpots: number;
   maxCapacity: number;
+  whitelistOnly?: boolean;
   barrierState: "CLOSED" | "OPEN";
   sensor1Active: boolean;
   sensor2Active: boolean;
@@ -87,8 +96,13 @@ export function adaptParkingStatus(data: BackendParkingStatus, config: ApiConfig
     sensorEntry: data.sensor1Active,
     sensorExit: data.sensor2Active,
     stats: data.stats,
+    whitelistOnly: data.whitelistOnly ?? false,
     activeSpots: data.activeSpots,
-    sessions: data.sessions.map((session) => ({ ...session, photo: backendImageUrl(config.baseUrl, session.photo) })),
+    sessions: data.sessions.map((session) => ({
+      ...session,
+      photo: backendImageUrl(config.baseUrl, session.photo),
+      ...(session.exitPhoto ? { exitPhoto: backendImageUrl(config.baseUrl, session.exitPhoto) } : {}),
+    })),
     whitelist: data.whitelist,
     lastEvent: capture ? {
       kind: kinds[capture.eventType], plate: capture.plate,
@@ -145,7 +159,11 @@ async function request<T>(cfg: ApiConfig, path: string, init?: RequestInit): Pro
       ...init?.headers,
     },
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    // The PHP backend answers errors with { ok: false, error: "<mesaj>" }.
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error || `HTTP ${res.status}`);
+  }
   return res.json() as Promise<T>;
 }
 
@@ -155,15 +173,23 @@ export const api = {
   closeSession: (c: ApiConfig, id: string) =>
     request<{ ok: boolean }>(c, `/api/parking/sessions/${encodeURIComponent(id)}/close`, { method: "POST" }),
   notifySms: (c: ApiConfig, id: string) =>
-    request<{ ok: boolean }>(c, `/api/parking/sessions/${id}/notify`, { method: "POST" }),
+    request<{ ok: boolean }>(c, `/api/parking/sessions/${encodeURIComponent(id)}/notify`, { method: "POST" }),
   addWhitelist: (c: ApiConfig, e: WhitelistEntry) =>
     request<{ ok: boolean }>(c, "/api/parking/whitelist", { method: "POST", body: JSON.stringify(e) }),
   removeWhitelist: (c: ApiConfig, plate: string) =>
     request<{ ok: boolean }>(c, `/api/parking/whitelist/${encodeURIComponent(plate)}`, { method: "DELETE" }),
+  updateSettings: (c: ApiConfig, settings: { maxCapacity?: number; whitelistOnly?: boolean }) =>
+    request<{ ok: boolean; maxCapacity: number; whitelistOnly: boolean }>(c, "/api/parking/settings", { method: "POST", body: JSON.stringify(settings) }),
 };
 
 export function normalizePlate(p: string) {
   return p.toUpperCase().replace(/\s+/g, " ").trim();
+}
+
+/** "cv 10-pro" and "CV10PRO" compare equal. */
+export function samePlate(a: string, b: string) {
+  const key = (p: string) => p.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return key(a) === key(b);
 }
 
 export function formatDuration(ms: number) {

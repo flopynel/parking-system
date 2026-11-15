@@ -1,0 +1,4 @@
+# /api/parking/<ruta> -> api.php?route=<ruta>
+# (inclusiv rute cu mai multe segmente: sessions/<id>/close, whitelist/<numar>)
+RewriteEngine On
+RewriteRule ^api/parking/(.*)$ api.php?route=$1 [QSA,L,B]

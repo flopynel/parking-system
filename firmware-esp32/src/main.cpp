@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <ArduinoJson.h>
 #include "esp_camera.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
@@ -15,7 +16,8 @@
 // =========================================================================
 const char* WIFI_SSID = "S21 Ultra 5G";
 const char* WIFI_PASS = "cristian";
-const char* SERVER_URL = "https://parking.hailamasina.ro/api/parking/capture";
+// Baza API-ului: <API_BASE>/capture, <API_BASE>/device, <API_BASE>/sessions/<id>/cancel
+const char* API_BASE = "https://parking.hailamasina.ro/api/parking";
 
 // =========================================================================
 // PINI CAMERA OV2640 (AI-THINKER ESP32-CAM)
@@ -42,23 +44,52 @@ const char* SERVER_URL = "https://parking.hailamasina.ro/api/parking/capture";
 // =========================================================================
 #define I2C_SDA       14
 #define I2C_SCL       15
-#define TRIG_COMUN    12  
-#define ECHO_INTRARE  13  
+#define TRIG_COMUN    12
+#define ECHO_INTRARE  13
 #define ECHO_IESIRE   3   // GPIO3 (U0RXD). NU folosi GPIO16: e CS-ul PSRAM pe ESP32-CAM!
-#define SERVO_PIN     2   
-#define FLASH_LED     4   
+#define SERVO_PIN     2
+#define FLASH_LED     4
 
 #define SCREEN_WIDTH  128
 #define SCREEN_HEIGHT 32
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 Servo barrierServo;
 
-const int CAPACITATE_MAX = 5;
-int masiniPrezente = 0;
 const float PRAG_DETECTIE_CM = 8.0;
 const float PRAG_ELIBERARE_CM = 12.0;
 const unsigned long TIMEOUT_TRANZIT = 8000;
+const unsigned long INTERVAL_SINCRONIZARE = 1000;  // cat de des intrebam serverul (ms)
+const unsigned long SERVER_OFFLINE_DUPA = 8000;    // fara raspuns de atata timp -> mod offline
 bool cameraOk = false;
+
+// Valori locale (folosite si cand serverul nu raspunde). Cand serverul e online le preluam de acolo,
+// asa ca inchiderea unei sesiuni / schimbarea capacitatii din pagina ajung si pe placa.
+int capacitateMax = 5;
+int masiniPrezente = 0;
+// Dupa un tranzit ignoram scurt valorile de la server (pot fi dintr-o cerere pornita inainte de tranzit)
+unsigned long ignoraServerPanaLa = 0;
+
+// =========================================================================
+// STARE PARTAJATA intre task-ul de comunicatie (core 0) si loop() (core 1)
+// =========================================================================
+SemaphoreHandle_t httpMutex;                  // o singura conexiune HTTPS odata (memorie TLS limitata)
+volatile bool senzor1Activ = false;           // raportate serverului -> afisate in pagina
+volatile bool senzor2Activ = false;
+volatile bool barieraRidicata = false;
+volatile bool comandaManualaDeschis = false;  // butonul "Actioneaza Bariera Manual" din pagina
+volatile int serverOcupate = 0;
+volatile int serverCapacitate = 5;
+volatile unsigned long ultimulRaspunsServer = 0;
+volatile bool amRaspunsServer = false;
+
+struct RaspunsCaptura {
+  bool valid = false;   // serverul a raspuns cu JSON valid
+  bool allow = true;
+  String plate;
+  String reasonCode;    // FULL | UNAUTHORIZED | UNREAD
+  String sessionId;
+  int spot = 0;
+};
 
 bool initCamera();
 void conectareWiFi();
@@ -66,7 +97,23 @@ float citesteSenzorCm(int echoPin);
 void actualizeazaOLED(String rand1, String rand2);
 void afiseazaStareParcare();
 void asteaptaEliberareSenzori();
-bool trimitePozaLaServer(String tipEveniment);
+RaspunsCaptura trimitePozaLaServer(const char* tipEveniment);
+void anuleazaSesiune(const String& sessionId);
+void taskComunicatie(void* param);
+
+bool serverOnline() {
+  return amRaspunsServer && (millis() - ultimulRaspunsServer < SERVER_OFFLINE_DUPA);
+}
+
+void seteazaBariera(bool ridicata) {
+  barrierServo.write(ridicata ? 90 : 0);
+  barieraRidicata = ridicata;
+}
+
+// Dupa un tranzit, bariera ramane sus doar daca a fost ridicata manual din pagina
+void coboaraBarieraDupaTranzit() {
+  seteazaBariera(serverOnline() && comandaManualaDeschis);
+}
 
 void setup() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
@@ -103,10 +150,16 @@ void setup() {
   ESP32PWM::allocateTimer(2);
   barrierServo.setPeriodHertz(50);
   barrierServo.attach(SERVO_PIN, 500, 2400);
-  barrierServo.write(0);
+  seteazaBariera(false);
 
   // 4. Wi-Fi
   conectareWiFi();
+
+  // 5. Comunicatia periodica cu serverul ruleaza separat pe core 0,
+  //    ca loop()-ul (senzori, bariera) sa nu fie blocat de cererile HTTPS
+  httpMutex = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(taskComunicatie, "comunicatie", 12288, NULL, 1, NULL, 0);
+
   afiseazaStareParcare();
 }
 
@@ -202,87 +255,198 @@ void actualizeazaOLED(String rand1, String rand2) {
 }
 
 void afiseazaStareParcare() {
-  int libere = CAPACITATE_MAX - masiniPrezente;
-  String statusSus = (libere > 0) ? "PARCARE DISPONIBILA" : "PARCARE COMPLETA!";
-  String statusJos = "LIBER: " + String(libere) + "/" + String(CAPACITATE_MAX);
+  if (barieraRidicata && comandaManualaDeschis) {
+    actualizeazaOLED("BARIERA DIN PAGINA", "RIDICATA");
+    return;
+  }
+  int libere = max(0, capacitateMax - masiniPrezente);
+  String statusSus;
+  if (serverOnline()) statusSus = (libere > 0) ? "PARCARE DISPONIBILA" : "PARCARE COMPLETA!";
+  else statusSus = (libere > 0) ? "DISPONIBIL (OFFLINE)" : "COMPLET (OFFLINE)";
+  String statusJos = "LIBER: " + String(libere) + "/" + String(capacitateMax);
   actualizeazaOLED(statusSus, statusJos);
 }
 
-bool trimitePozaLaServer(String tipEveniment) {
+// =========================================================================
+// COMUNICATIE CU SERVERUL
+// =========================================================================
+// Trimite o cerere HTTPS si intoarce codul HTTP (<= 0 = eroare de retea). Raspunsul ajunge in `raspuns`.
+int cerereHttp(const String& url, bool post, uint8_t* body, size_t len, const char* tipEveniment,
+               String& raspuns, uint16_t timeoutMs) {
+  if (WiFi.status() != WL_CONNECTED) return -1;
+  int cod = -1;
+  xSemaphoreTake(httpMutex, portMAX_DELAY);
+  {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    if (http.begin(client, url)) {
+      http.setTimeout(timeoutMs);
+      if (tipEveniment) {
+        http.addHeader("Content-Type", "image/jpeg");
+        http.addHeader("X-Event-Type", tipEveniment);
+      }
+      if (!post) cod = http.GET();
+      else if (body) cod = http.POST(body, len);
+      else cod = http.POST(String(""));
+      if (cod > 0) raspuns = http.getString();
+      http.end();
+    }
+  }
+  xSemaphoreGive(httpMutex);
+  return cod;
+}
+
+// Sincronizare periodica: trimitem starea senzorilor si a barierei (afisate in pagina) si primim
+// comanda manuala de bariera, numarul de masini si capacitatea setate din pagina.
+void taskComunicatie(void* param) {
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.reconnect();
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      continue;
+    }
+
+    String url = String(API_BASE) + "/device?s1=" + (senzor1Activ ? "1" : "0") +
+                 "&s2=" + (senzor2Activ ? "1" : "0") + "&barrier=" + (barieraRidicata ? "1" : "0");
+    String raspuns;
+    int cod = cerereHttp(url, false, nullptr, 0, nullptr, raspuns, 5000);
+    if (cod == 200) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, raspuns)) {
+        serverOcupate = doc["occupied"] | (int)serverOcupate;
+        serverCapacitate = doc["capacity"] | (int)serverCapacitate;
+        comandaManualaDeschis = doc["manualOpen"] | false;
+        ultimulRaspunsServer = millis();
+        amRaspunsServer = true;
+      }
+    } else {
+      Serial.printf("[SYNC] Eroare HTTP: %d\n", cod);
+    }
+    vTaskDelay(pdMS_TO_TICKS(INTERVAL_SINCRONIZARE));
+  }
+}
+
+// Aplicam pe placa ce s-a schimbat din pagina (doar cand nu e niciun tranzit in desfasurare)
+void aplicaStareServer() {
+  if (!serverOnline() || (long)(millis() - ignoraServerPanaLa) < 0) return;
+  bool schimbat = false;
+  if (masiniPrezente != serverOcupate || capacitateMax != serverCapacitate) {
+    masiniPrezente = serverOcupate;
+    capacitateMax = serverCapacitate;
+    schimbat = true;
+  }
+  if (barieraRidicata != comandaManualaDeschis) {
+    seteazaBariera(comandaManualaDeschis);
+    schimbat = true;
+  }
+  if (schimbat) afiseazaStareParcare();
+}
+
+RaspunsCaptura trimitePozaLaServer(const char* tipEveniment) {
+  RaspunsCaptura r;
   actualizeazaOLED("CAPTURA FOTO...", tipEveniment);
   digitalWrite(FLASH_LED, HIGH);
   delay(100);
 
   camera_fb_t * fb = NULL;
   if (cameraOk) {
-    fb = esp_camera_fb_get();
+    fb = esp_camera_fb_get();          // primul cadru e de obicei vechi -> il aruncam
     if (fb) esp_camera_fb_return(fb);
     fb = esp_camera_fb_get();
   }
-
   digitalWrite(FLASH_LED, LOW);
 
   if (!fb) {
     Serial.println("Eroare cadru camera!");
-    return true; 
+    return r;  // valid = false -> decizie locala
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    actualizeazaOLED("TRIMITERE...", String(fb->len / 1024) + " KB");
-    WiFiClientSecure client;
-    client.setInsecure();
-
-    HTTPClient http;
-    String url = String(SERVER_URL) + "?type=" + tipEveniment;
-    if (http.begin(client, url)) {
-      http.addHeader("Content-Type", "image/jpeg");
-      http.addHeader("X-Event-Type", tipEveniment);
-
-      int httpCode = http.POST(fb->buf, fb->len);
-      Serial.printf("HTTP POST Status: %d\n", httpCode);
-      if (httpCode > 0) {
-        String raspuns = http.getString();
-        Serial.println("Raspuns: " + raspuns);
-      }
-      http.end();
-    }
-  }
-
+  actualizeazaOLED("CITIRE NUMAR...", String(fb->len / 1024) + " KB");
+  String raspuns;
+  // OCR-ul de pe server poate dura cateva secunde -> timeout generos
+  int cod = cerereHttp(String(API_BASE) + "/capture?type=" + tipEveniment, true,
+                       fb->buf, fb->len, tipEveniment, raspuns, 25000);
   esp_camera_fb_return(fb);
-  return true;
+  Serial.printf("HTTP POST Status: %d\n", cod);
+  if (cod <= 0) return r;
+  Serial.println("Raspuns: " + raspuns);
+
+  JsonDocument doc;
+  if (cod == 200 && !deserializeJson(doc, raspuns)) {
+    r.valid = true;
+    r.allow = doc["allow"] | true;
+    r.plate = doc["plate"] | "";
+    r.reasonCode = doc["reasonCode"] | "";
+    r.sessionId = doc["sessionId"] | "";
+    r.spot = doc["spot"] | 0;
+  }
+  return r;
+}
+
+// Masina nu a trecut de bariera in timp util -> stergem sesiunea creata la captura
+void anuleazaSesiune(const String& sessionId) {
+  if (sessionId.isEmpty()) return;
+  String raspuns;
+  int cod = cerereHttp(String(API_BASE) + "/sessions/" + sessionId + "/cancel", true,
+                       nullptr, 0, nullptr, raspuns, 8000);
+  Serial.printf("Anulare sesiune %s: %d\n", sessionId.c_str(), cod);
 }
 
 void asteaptaEliberareSenzori() {
-  while (citesteSenzorCm(ECHO_INTRARE) < PRAG_ELIBERARE_CM || 
-         citesteSenzorCm(ECHO_IESIRE) < PRAG_ELIBERARE_CM) {
+  while (true) {
+    bool s1 = citesteSenzorCm(ECHO_INTRARE) < PRAG_ELIBERARE_CM;
+    bool s2 = citesteSenzorCm(ECHO_IESIRE) < PRAG_ELIBERARE_CM;
+    senzor1Activ = s1;
+    senzor2Activ = s2;
+    if (!s1 && !s2) break;
     delay(100);
   }
+  senzor1Activ = false;
+  senzor2Activ = false;
   delay(400);
+}
+
+void afiseazaRespingere(const RaspunsCaptura& r) {
+  if (r.reasonCode == "UNAUTHORIZED") actualizeazaOLED("ACCES NEAUTORIZAT", r.plate);
+  else if (r.reasonCode == "UNREAD") actualizeazaOLED("NR. NECITIT", "RESPINS");
+  else actualizeazaOLED("ACCES RESPINS!", "PLIN " + String(masiniPrezente) + "/" + String(capacitateMax));
 }
 
 void loop() {
   float distIntrare = citesteSenzorCm(ECHO_INTRARE);
   delay(30);
   float distIesire = citesteSenzorCm(ECHO_IESIRE);
+  senzor1Activ = distIntrare < PRAG_DETECTIE_CM;
+  senzor2Activ = distIesire < PRAG_DETECTIE_CM;
 
-  if (distIntrare < PRAG_DETECTIE_CM) {
-    if (masiniPrezente >= CAPACITATE_MAX) {
-      actualizeazaOLED("ACCES RESPINS!", "PLIN 5/5!");
-      delay(2000);
+  if (senzor1Activ) {
+    // ---------------- INTRARE: decizia o ia serverul (whitelist, locuri libere) ----------------
+    RaspunsCaptura r;
+    if (!serverOnline() && masiniPrezente >= capacitateMax) {
+      r.allow = false;                 // offline si plin: respingem local, fara poza
+    } else {
+      r = trimitePozaLaServer("ENTRY");
+      if (!r.valid) r.allow = masiniPrezente < capacitateMax;  // server indisponibil -> decizie locala
+    }
+
+    if (!r.allow) {
+      afiseazaRespingere(r);
+      delay(2500);
       asteaptaEliberareSenzori();
       afiseazaStareParcare();
       return;
     }
 
-    trimitePozaLaServer("ENTRY");
-    actualizeazaOLED("INTRARE OK", "AVANSATI->");
-    barrierServo.write(90);
+    if (r.valid && r.spot > 0) actualizeazaOLED("INTRARE OK - MERGETI", "LOCUL " + String(r.spot));
+    else actualizeazaOLED("INTRARE OK", "AVANSATI->");
+    seteazaBariera(true);
 
     unsigned long startTranzit = millis();
     bool intrareConfirmata = false;
-
     while (millis() - startTranzit < TIMEOUT_TRANZIT) {
       if (citesteSenzorCm(ECHO_IESIRE) < PRAG_DETECTIE_CM) {
+        senzor2Activ = true;
         intrareConfirmata = true;
         break;
       }
@@ -292,19 +456,26 @@ void loop() {
     if (intrareConfirmata) {
       masiniPrezente++;
       asteaptaEliberareSenzori();
+    } else {
+      Serial.println("Intrare neconfirmata de senzorul 2 in 8s -> tranzit anulat");
+      actualizeazaOLED("NU A INTRAT IN 8s", "ANULAT");
+      if (r.valid) anuleazaSesiune(r.sessionId);  // altfel serverul ar numara o masina care nu a intrat
+      delay(1500);
     }
-    barrierServo.write(0);
+    coboaraBarieraDupaTranzit();
+    ignoraServerPanaLa = millis() + 2500;
     afiseazaStareParcare();
   }
-  else if (distIesire < PRAG_DETECTIE_CM) {
+  else if (senzor2Activ) {
+    // ---------------- IESIRE ----------------
     actualizeazaOLED("IESIRE...", "<-AVANSATI");
-    barrierServo.write(90);
+    seteazaBariera(true);
 
     unsigned long startTranzit = millis();
     bool iesireConfirmata = false;
-
     while (millis() - startTranzit < TIMEOUT_TRANZIT) {
       if (citesteSenzorCm(ECHO_INTRARE) < PRAG_DETECTIE_CM) {
+        senzor1Activ = true;
         iesireConfirmata = true;
         break;
       }
@@ -313,12 +484,17 @@ void loop() {
 
     if (iesireConfirmata) {
       delay(200);
-      trimitePozaLaServer("EXIT");
+      RaspunsCaptura r = trimitePozaLaServer("EXIT");  // serverul inchide sesiunea si elibereaza locul
       if (masiniPrezente > 0) masiniPrezente--;
+      if (r.valid && r.plate.length()) actualizeazaOLED("DRUM BUN!", r.plate);
       asteaptaEliberareSenzori();
     }
-    barrierServo.write(0);
+    coboaraBarieraDupaTranzit();
+    ignoraServerPanaLa = millis() + 2500;
     afiseazaStareParcare();
+  }
+  else {
+    aplicaStareServer();
   }
 
   delay(80);

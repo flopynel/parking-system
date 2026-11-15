@@ -7,6 +7,7 @@ import {
   api,
   loadConfig,
   normalizePlate,
+  samePlate,
   saveConfig,
   type ApiConfig,
   type CaptureEvent,
@@ -54,6 +55,8 @@ export function useParking() {
   const [mounted, setMounted] = useState(false);
   const [now, setNow] = useState(Date.now());
   const barrierTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // Re-fetches live status right after a dashboard action instead of waiting for the next poll.
+  const refreshLive = useRef<() => void>(() => {});
 
   useEffect(() => {
     setMounted(true);
@@ -99,8 +102,9 @@ export function useParking() {
       }
     };
     poll();
+    refreshLive.current = () => { void poll(); };
     const t = setInterval(poll, 1000);
-    return () => { alive = false; clearInterval(t); };
+    return () => { alive = false; clearInterval(t); refreshLive.current = () => {}; };
   }, [mounted, demo, config]);
 
   const pulseBarrier = useCallback((sensor: "sensorEntry" | "sensorExit") => {
@@ -111,11 +115,29 @@ export function useParking() {
     }, 4000);
   }, []);
 
-  const setConfig = (c: ApiConfig) => {
+  // Runs a backend mutation in live mode: shows the server's error message and refreshes on success.
+  const live = async (action: () => Promise<unknown>, success?: string) => {
+    try {
+      await action();
+      if (success) toast.success(success);
+      refreshLive.current();
+      return true;
+    } catch (e) {
+      toast.error(e instanceof Error && e.message ? e.message : "Backend indisponibil");
+      return false;
+    }
+  };
+
+  const setConfig = (c: ApiConfig, whitelistOnly?: boolean) => {
     try { saveConfig(c); } catch { toast.error("Configurarea nu poate fi salvată"); return; }
     setConfigState(c);
-    setState((s) => ({ ...s, capacity: c.capacity }));
-    toast.success("Configurare salvată");
+    if (demo) {
+      setState((s) => ({ ...s, capacity: c.capacity, ...(whitelistOnly === undefined ? {} : { whitelistOnly }) }));
+      toast.success("Configurare salvată");
+      return;
+    }
+    // Live mode: capacity and access policy live in the backend (gestionare.json).
+    void live(() => api.updateSettings(c, { maxCapacity: c.capacity, ...(whitelistOnly === undefined ? {} : { whitelistOnly }) }), "Configurare salvată");
   };
 
   const simulateEntry = (plateIn?: string, photo: string = sample) => {
@@ -133,13 +155,21 @@ export function useParking() {
         return s;
       }
       const taken = new Set(parked.map((p) => p.spot));
-      const spot = Array.from({ length: s.capacity }, (_, i) => i + 1).find((n) => !taken.has(n));
+      // No per-spot sensors: assign a random free spot (same rule as the backend).
+      const free = Array.from({ length: s.capacity }, (_, i) => i + 1).filter((n) => !taken.has(n));
+      const spot = free[Math.floor(Math.random() * free.length)];
       if (!spot) {
         toast.error("Parcare plină — acces respins");
         const ev: CaptureEvent = { kind: "rejected", plate, at: Date.now(), confidence, photo };
-        return { ...s, lastEvent: ev, sessions: [{ id: crypto.randomUUID(), plate, accessType: "rejected", entryAt: Date.now(), exitAt: null, status: "blocked", spot: null, photo, confidence }, ...s.sessions] };
+        return { ...s, lastEvent: ev, sessions: [{ id: crypto.randomUUID(), plate, accessType: "rejected", entryAt: Date.now(), exitAt: null, status: "blocked", spot: null, photo, confidence, note: "Parcare plină" }, ...s.sessions] };
       }
-      const accessType = wl.includes(plate) ? "whitelist" : "visitor";
+      const authorized = wl.some((w) => samePlate(w, plate));
+      if (s.whitelistOnly && !authorized) {
+        toast.error(`Acces respins: ${plate} nu este autorizat`);
+        const ev: CaptureEvent = { kind: "rejected", plate, at: Date.now(), confidence, photo };
+        return { ...s, lastEvent: ev, sessions: [{ id: crypto.randomUUID(), plate, accessType: "rejected", entryAt: Date.now(), exitAt: null, status: "blocked", spot: null, photo, confidence, note: "Număr neautorizat" }, ...s.sessions] };
+      }
+      const accessType = authorized ? "whitelist" : "visitor";
       toast.success(`Intrare detectată: ${plate} → Locul ${spot}`);
       pulseBarrier("sensorEntry");
       return {
@@ -162,7 +192,7 @@ export function useParking() {
       return {
         ...s,
         lastEvent: { kind: "exit", plate: target.plate, at: Date.now(), confidence: 93 + Math.random() * 6, photo: target.photo },
-        sessions: s.sessions.map((x) => (x.id === target.id ? { ...x, status: "exited", exitAt: Date.now(), spot: null } : x)),
+        sessions: s.sessions.map((x) => (x.id === target.id ? { ...x, status: "exited", exitAt: Date.now(), spot: null, exitPhoto: target.photo } : x)),
       };
     });
   };
@@ -176,13 +206,13 @@ export function useParking() {
     setState((s) => ({
       ...s,
       lastEvent: { kind: "rejected", plate, at: Date.now(), confidence, photo: sample },
-      sessions: [{ id: crypto.randomUUID(), plate, accessType: "rejected", entryAt: Date.now(), exitAt: null, status: "blocked", spot: null, photo: sample, confidence }, ...s.sessions],
+      sessions: [{ id: crypto.randomUUID(), plate, accessType: "rejected", entryAt: Date.now(), exitAt: null, status: "blocked", spot: null, photo: sample, confidence, note: "Număr neautorizat" }, ...s.sessions],
     }));
   };
 
   const toggleBarrier = async () => {
     if (!demo) {
-      try { await api.toggleBarrier(config); toast.success("Comandă trimisă barierei"); } catch { toast.error("Backend indisponibil"); }
+      await live(() => api.toggleBarrier(config), "Comandă trimisă barierei");
       return;
     }
     setState((s) => ({ ...s, barrierOpen: !s.barrierOpen }));
@@ -190,26 +220,26 @@ export function useParking() {
   };
 
   const closeSession = async (id: string) => {
-    if (!demo) { try { await api.closeSession(config, id); toast.success("Sesiune închisă manual"); } catch { toast.error("Backend indisponibil"); } return; }
+    if (!demo) { await live(() => api.closeSession(config, id), "Sesiune închisă manual"); return; }
     setState((s) => ({ ...s, sessions: s.sessions.map((x) => (x.id === id ? { ...x, status: "exited", exitAt: Date.now(), spot: null } : x)) }));
     toast.success("Sesiune închisă manual");
   };
 
   const notifySms = async (id: string) => {
-    if (!demo) { try { await api.notifySms(config, id); } catch { toast.error("Webhook SMS indisponibil"); return; } }
-    toast.success("Notificare SMS trimisă");
+    if (!demo) { await live(() => api.notifySms(config, id), "Notificare SMS trimisă"); return; }
+    toast.success("Notificare SMS trimisă (simulare)");
   };
 
   const addWhitelist = async (e: WhitelistEntry) => {
     const entry = { ...e, plate: normalizePlate(e.plate) };
-    if ((demo ? state : liveState).whitelist.some((w) => w.plate === entry.plate)) { toast.warning("Numărul există deja"); return; }
-    if (!demo) { try { await api.addWhitelist(config, entry); toast.success(`${entry.plate} adăugat în whitelist`); } catch { toast.error("Backend indisponibil"); } return; }
+    if ((demo ? state : liveState).whitelist.some((w) => samePlate(w.plate, entry.plate))) { toast.warning("Numărul există deja"); return; }
+    if (!demo) { await live(() => api.addWhitelist(config, entry), `${entry.plate} adăugat în whitelist`); return; }
     setState((s) => ({ ...s, whitelist: [...s.whitelist, entry] }));
     toast.success(`${entry.plate} adăugat în whitelist`);
   };
 
   const removeWhitelist = async (plate: string) => {
-    if (!demo) { try { await api.removeWhitelist(config, plate); toast.info(`${plate} eliminat`); } catch { toast.error("Backend indisponibil"); } return; }
+    if (!demo) { if (await live(() => api.removeWhitelist(config, plate))) toast.info(`${plate} eliminat`); return; }
     setState((s) => ({ ...s, whitelist: s.whitelist.filter((w) => w.plate !== plate) }));
     toast.info(`${plate} eliminat`);
   };

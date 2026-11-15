@@ -1,0 +1,6 @@
+# Date generate la rulare (baza de date in fisiere + poze)
+data/*.json
+data/*.tmp
+data/.lock
+uploads/
+parking_data.json*

@@ -1,0 +1,2 @@
+# Fisierele JSON (numere, telefoane, istoric) nu trebuie sa fie accesibile direct din browser
+Require all denied

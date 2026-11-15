@@ -94,7 +94,7 @@ export default function Dashboard() {
             <label className="flex items-center gap-2 text-sm">
               <Switch checked={p.demo} onCheckedChange={p.setDemo} /> Mod Demo / Simulator IoT
             </label>
-            <SettingsDialog config={p.config} onSave={p.setConfig} onResetDemo={p.resetDemo} />
+            <SettingsDialog config={p.config} capacity={state.capacity} whitelistOnly={state.whitelistOnly ?? false} demo={p.demo} onSave={p.setConfig} onResetDemo={p.resetDemo} />
           </div>
         </div>
       </header>
@@ -121,7 +121,8 @@ export default function Dashboard() {
               <Row label="Senzor 1 (Intrare)">{state.sensorEntry ? <Pill tone="warning">Vehicul detectat</Pill> : <Pill tone="success">Liber</Pill>}</Row>
               <Row label="Senzor 2 (Ieșire)">{state.sensorExit ? <Pill tone="warning">Vehicul detectat</Pill> : <Pill tone="success">Liber</Pill>}</Row>
             </div>
-            <Button variant="outline" className="mt-4 w-full" onClick={p.toggleBarrier}>Acționează Bariera Manual</Button>
+            <Button variant="outline" className="mt-4 w-full" onClick={p.toggleBarrier}>{state.barrierOpen ? "Coboară Bariera (manual)" : "Ridică Bariera (manual)"}</Button>
+            {!p.demo && <p className="mt-2 text-xs text-muted-foreground">Comanda ajunge la ESP32 în ~1-2 s. Bariera rămâne ridicată până o cobori din nou.</p>}
           </Panel>
 
           <Panel title="Statistici Azi" icon={Clock}>
@@ -281,7 +282,8 @@ function HistoryTable({ p }: { p: P }) {
 
   const access = (s: Session) => s.accessType === "whitelist" ? <Pill tone="success">Autorizat Whitelist</Pill>
     : s.accessType === "visitor" ? <Pill tone="warning">Vizitator</Pill> : <Pill tone="destructive">Respins</Pill>;
-  const status = (s: Session) => s.status === "parked" ? <Pill tone="success">În Parcare</Pill>
+  const status = (s: Session) => s.cancelled ? <Pill tone="muted">Tranzit Anulat</Pill>
+    : s.status === "parked" ? <Pill tone="success">În Parcare</Pill>
     : s.status === "exited" ? <Pill tone="muted">Ieșit</Pill> : <Pill tone="destructive">Acces Blocat</Pill>;
 
   return (
@@ -310,7 +312,19 @@ function HistoryTable({ p }: { p: P }) {
           <TableBody>
             {rows.map((s) => (
               <TableRow key={s.id}>
-                <TableCell><img src={s.photo} alt="" loading="lazy" width={64} height={48} className="h-10 w-14 rounded object-cover" /></TableCell>
+                <TableCell>
+                  <div className="flex gap-1">
+                    <a href={s.photo} target="_blank" rel="noreferrer" title="Poză intrare">
+                      <img src={s.photo} alt={`Intrare ${s.plate}`} loading="lazy" width={64} height={48} className="h-10 w-14 rounded object-cover" />
+                    </a>
+                    {s.exitPhoto && s.exitPhoto !== s.photo && (
+                      <a href={s.exitPhoto} target="_blank" rel="noreferrer" title="Poză ieșire" className="relative">
+                        <img src={s.exitPhoto} alt={`Ieșire ${s.plate}`} loading="lazy" width={64} height={48} className="h-10 w-14 rounded object-cover ring-2 ring-info" />
+                        <span className="absolute bottom-0 right-0 rounded-tl bg-info px-1 text-[9px] font-bold text-white">OUT</span>
+                      </a>
+                    )}
+                  </div>
+                </TableCell>
                 <TableCell><Plate plate={s.plate} size="sm" /></TableCell>
                 <TableCell>{access(s)}</TableCell>
                 <TableCell className="whitespace-nowrap font-mono text-xs">{fmt(s.entryAt)}</TableCell>
@@ -318,7 +332,10 @@ function HistoryTable({ p }: { p: P }) {
                 <TableCell className="whitespace-nowrap font-mono text-xs">
                   {s.status === "blocked" ? "—" : formatDuration((s.exitAt ?? p.now) - s.entryAt)}
                 </TableCell>
-                <TableCell>{status(s)}</TableCell>
+                <TableCell>
+                  {status(s)}
+                  {s.note && <div className="mt-1 max-w-56 text-[11px] leading-tight text-muted-foreground">{s.note}</div>}
+                </TableCell>
                 <TableCell className="text-right">
                   <div className="flex justify-end gap-1">
                     {s.status === "parked" && <Button size="sm" variant="outline" onClick={() => p.closeSession(s.id)}><LogOut className="h-3.5 w-3.5" /> Închide</Button>}
@@ -335,11 +352,15 @@ function HistoryTable({ p }: { p: P }) {
   );
 }
 
-function SettingsDialog({ config, onSave, onResetDemo }: { config: ApiConfig; onSave: (c: ApiConfig) => void; onResetDemo: () => void }) {
+function SettingsDialog({ config, capacity, whitelistOnly, demo, onSave, onResetDemo }: {
+  config: ApiConfig; capacity: number; whitelistOnly: boolean; demo: boolean;
+  onSave: (c: ApiConfig, whitelistOnly: boolean) => void; onResetDemo: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const [c, setC] = useState(config);
+  const [wlOnly, setWlOnly] = useState(whitelistOnly);
   return (
-    <Dialog open={open} onOpenChange={(o) => { setOpen(o); if (o) setC(config); }}>
+    <Dialog open={open} onOpenChange={(o) => { setOpen(o); if (o) { setC({ ...config, capacity }); setWlOnly(whitelistOnly); } }}>
       <DialogTrigger asChild><Button size="icon" aria-label="Setări"><Settings className="h-4 w-4" /></Button></DialogTrigger>
       <DialogContent>
         <DialogHeader><DialogTitle>Configurare Backend</DialogTitle></DialogHeader>
@@ -347,10 +368,18 @@ function SettingsDialog({ config, onSave, onResetDemo }: { config: ApiConfig; on
           <div className="space-y-1"><Label>URL API Backend (VITE_API_BASE_URL)</Label><Input placeholder="http://192.168.1.10:3000" value={c.baseUrl} onChange={(e) => setC({ ...c, baseUrl: e.target.value })} /></div>
           <div className="space-y-1"><Label>Cheie API</Label><Input type="password" value={c.apiKey} onChange={(e) => setC({ ...c, apiKey: e.target.value })} /></div>
           <div className="space-y-1"><Label>Capacitate maximă parcare</Label><Input type="number" min={1} max={50} value={c.capacity} onChange={(e) => setC({ ...c, capacity: Math.max(1, Number(e.target.value) || 5) })} /></div>
+          <label className="flex items-start justify-between gap-3 rounded-md border p-3">
+            <span className="space-y-0.5">
+              <span className="block text-sm font-medium">Acces doar pentru numere autorizate</span>
+              <span className="block text-xs text-muted-foreground">Vizitatorii care nu sunt în whitelist sunt respinși la intrare.</span>
+            </span>
+            <Switch checked={wlOnly} onCheckedChange={setWlOnly} />
+          </label>
+          {!demo && <p className="text-xs text-muted-foreground">Capacitatea și regula de acces se salvează pe server (data/gestionare.json).</p>}
         </div>
         <DialogFooter>
           <Button size="sm" variant="outline" onClick={onResetDemo}><Trash2 className="h-4 w-4" /> Resetează Date Demo</Button>
-          <Button onClick={() => { onSave(c); setOpen(false); }}>Salvează</Button>
+          <Button onClick={() => { onSave(c, wlOnly); setOpen(false); }}>Salvează</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
