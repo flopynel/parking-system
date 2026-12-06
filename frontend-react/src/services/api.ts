@@ -20,6 +20,11 @@ export interface Session {
   note?: string;
   /** Entry cancelled by the ESP32 (car did not pass the barrier in time). */
   cancelled?: boolean;
+  /** Automatic SMS to the whitelisted owner after N minutes parked (backend, SMSO). */
+  smsStatus?: "sending" | "sent" | "failed" | "skipped";
+  smsSentAt?: number;
+  smsTo?: string;
+  smsError?: string;
 }
 
 export interface WhitelistEntry {

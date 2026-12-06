@@ -335,6 +335,7 @@ function HistoryTable({ p }: { p: P }) {
                 <TableCell>
                   {status(s)}
                   {s.note && <div className="mt-1 max-w-56 text-[11px] leading-tight text-muted-foreground">{s.note}</div>}
+                  <SmsInfo s={s} />
                 </TableCell>
                 <TableCell className="text-right">
                   <div className="flex justify-end gap-1">
@@ -350,6 +351,21 @@ function HistoryTable({ p }: { p: P }) {
       </div>
     </Panel>
   );
+}
+
+function SmsInfo({ s }: { s: Session }) {
+  if (s.smsStatus === "sent") return (
+    <div className="mt-1 flex items-center gap-1 text-[11px] text-success" title={s.smsTo}>
+      <MessageSquare className="h-3 w-3" /> SMS trimis {s.smsSentAt ? new Date(s.smsSentAt).toLocaleTimeString("ro-RO", { hour: "2-digit", minute: "2-digit" }) : ""}
+    </div>
+  );
+  if (s.smsStatus === "sending") return <div className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground"><MessageSquare className="h-3 w-3" /> SMS în curs...</div>;
+  if (s.smsStatus === "failed" || (s.smsStatus === "skipped" && s.smsError)) return (
+    <div className="mt-1 flex max-w-56 items-start gap-1 text-[11px] leading-tight text-destructive">
+      <MessageSquare className="mt-px h-3 w-3 shrink-0" /> SMS eșuat: {s.smsError}
+    </div>
+  );
+  return null;
 }
 
 function SettingsDialog({ config, capacity, whitelistOnly, demo, onSave, onResetDemo }: {

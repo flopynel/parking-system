@@ -58,6 +58,7 @@ Servo barrierServo;
 const float PRAG_DETECTIE_CM = 8.0;
 const float PRAG_ELIBERARE_CM = 12.0;
 const unsigned long TIMEOUT_TRANZIT = 8000;
+const int PAUZA_INAINTE_DE_POZA_SEC = 3;            // masina ajunge in fata camerei inainte de captura
 const unsigned long INTERVAL_SINCRONIZARE = 1000;  // cat de des intrebam serverul (ms)
 const unsigned long SERVER_OFFLINE_DUPA = 8000;    // fara raspuns de atata timp -> mod offline
 bool cameraOk = false;
@@ -407,6 +408,14 @@ void asteaptaEliberareSenzori() {
   delay(400);
 }
 
+// Pauza dintre detectia senzorului si poza, cu numaratoare inversa pe OLED
+void pauzaInaintePoza(const char* titlu) {
+  for (int s = PAUZA_INAINTE_DE_POZA_SEC; s > 0; s--) {
+    actualizeazaOLED(titlu, "POZA IN " + String(s) + "s");
+    delay(1000);
+  }
+}
+
 void afiseazaRespingere(const RaspunsCaptura& r) {
   if (r.reasonCode == "UNAUTHORIZED") actualizeazaOLED("ACCES NEAUTORIZAT", r.plate);
   else if (r.reasonCode == "UNREAD") actualizeazaOLED("NR. NECITIT", "RESPINS");
@@ -426,6 +435,13 @@ void loop() {
     if (!serverOnline() && masiniPrezente >= capacitateMax) {
       r.allow = false;                 // offline si plin: respingem local, fara poza
     } else {
+      pauzaInaintePoza("VEHICUL LA INTRARE");
+      // Masina a plecat de la bariera in timpul pauzei -> nu facem poza degeaba
+      if (citesteSenzorCm(ECHO_INTRARE) >= PRAG_ELIBERARE_CM) {
+        Serial.println("Vehiculul a plecat de la senzorul 1 inainte de poza");
+        afiseazaStareParcare();
+        return;
+      }
       r = trimitePozaLaServer("ENTRY");
       if (!r.valid) r.allow = masiniPrezente < capacitateMax;  // server indisponibil -> decizie locala
     }
@@ -483,7 +499,7 @@ void loop() {
     }
 
     if (iesireConfirmata) {
-      delay(200);
+      pauzaInaintePoza("IESIRE CONFIRMATA");
       RaspunsCaptura r = trimitePozaLaServer("EXIT");  // serverul inchide sesiunea si elibereaza locul
       if (masiniPrezente > 0) masiniPrezente--;
       if (r.valid && r.plate.length()) actualizeazaOLED("DRUM BUN!", r.plate);
